@@ -1,4 +1,4 @@
-import iconv from "iconv-lite";
+import { decodeText } from "../detection.js";
 import {
   DocumentConverter,
   type StreamInfo,
@@ -44,15 +44,6 @@ export class PlainTextConverter extends DocumentConverter {
     info: StreamInfo,
     _options?: ConvertOptions,
   ): Promise<ConversionResult> {
-    const charset = info.charset ?? "utf-8";
-    let text: string;
-
-    if (iconv.encodingExists(charset)) {
-      text = iconv.decode(input, charset);
-    } else {
-      text = input.toString("utf-8");
-    }
-
-    return { markdown: text.trim() };
+    return { markdown: decodeText(input, info).trim() };
   }
 }

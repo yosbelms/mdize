@@ -1,3 +1,4 @@
+import { decodeText } from "../detection.js";
 import { XMLParser } from "fast-xml-parser";
 import {
   DocumentConverter,
@@ -23,20 +24,20 @@ const parser = new XMLParser({
 export class XmlRssConverter extends DocumentConverter {
   accepts(input: Buffer, info: StreamInfo): boolean {
     if (info.mimetype && XML_MIMETYPES.has(info.mimetype)) {
-      return this.isFeed(input);
+      return this.isFeed(input, info);
     }
     if (info.extension && XML_EXTENSIONS.has(info.extension)) {
-      return this.isFeed(input);
+      return this.isFeed(input, info);
     }
     return false;
   }
 
   async convert(
     input: Buffer,
-    _info: StreamInfo,
+    info: StreamInfo,
     options?: ConvertOptions,
   ): Promise<ConversionResult> {
-    const xml = input.toString("utf-8");
+    const xml = decodeText(input, info);
     const parsed = parser.parse(xml);
 
     // RSS feed
@@ -52,9 +53,9 @@ export class XmlRssConverter extends DocumentConverter {
     throw new Error("Not a recognized RSS or Atom feed");
   }
 
-  private isFeed(input: Buffer): boolean {
+  private isFeed(input: Buffer, info: StreamInfo): boolean {
     try {
-      const xml = input.toString("utf-8");
+      const xml = decodeText(input, info);
       const parsed = parser.parse(xml);
       return !!(parsed.rss?.channel || parsed.feed);
     } catch {

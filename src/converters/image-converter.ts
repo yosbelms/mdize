@@ -5,11 +5,7 @@ import {
   type ConversionResult,
   type ConvertOptions,
 } from "../base-converter.js";
-import {
-  detectTables,
-  type PositionedWord,
-} from "./table-detector.js";
-
+import { withOcr } from "../ocr.js";
 const IMAGE_EXTENSIONS = new Set([".jpg", ".jpeg", ".png"]);
 const IMAGE_MIMETYPES = new Set(["image/jpeg", "image/png"]);
 
@@ -22,7 +18,7 @@ export class ImageConverter extends DocumentConverter {
 
   async convert(
     input: Buffer,
-    info: StreamInfo,
+    _info: StreamInfo,
     options?: ConvertOptions,
   ): Promise<ConversionResult> {
     const parts: string[] = [];
@@ -38,7 +34,7 @@ export class ImageConverter extends DocumentConverter {
 
     // OCR + structure detection (opt-in)
     if (options?.ocr) {
-      const ocrResult = await performOcr(input, info);
+      const ocrResult = await withOcr(options, async (ocr) => ocr?.recognize(input));
       if (ocrResult) {
         parts.push("");
         parts.push("## Extracted Text\n");
@@ -50,101 +46,74 @@ export class ImageConverter extends DocumentConverter {
   }
 }
 
-function extractExifMetadata(input: Buffer): [string, string][] {
-  const entries: [string, string][] = [];
-
-  try {
-    const tags = ExifReader(input);
-    if (!tags) return entries;
-
-    const mappings: [string, string[]][] = [
-      ["Image Size", ["ImageWidth", "ImageHeight"]],
-      ["Title", ["XPTitle", "title"]],
-      ["Description", ["ImageDescription", "XPComment", "description"]],
-      ["Keywords", ["XPKeywords", "subject"]],
-      ["Artist", ["Artist", "XPAuthor"]],
-      ["Date Created", ["DateTimeOriginal", "CreateDate"]],
-      ["GPS Position", ["GPSLatitude", "GPSLongitude"]],
-    ];
-
-    for (const [label, keys] of mappings) {
-      if (label === "Image Size") {
-        const w = getTagValue(tags, "ImageWidth") ?? getTagValue(tags, "PixelXDimension");
-        const h = getTagValue(tags, "ImageHeight") ?? getTagValue(tags, "PixelYDimension");
-        if (w && h) {
-          entries.push([label, `${w}x${h}`]);
-        }
-        continue;
+/** exif-reader expects the APP1 payload (JPEG) or the TIFF data in eXIf (PNG). */
+function findExif(input: Buffer): Buffer | undefined {
+  if (input[0] === 0xff && input[1] === 0xd8) {
+    let offset = 2;
+    while (input[offset] === 0xff) {
+      while (input[offset] === 0xff) offset++;
+      const marker = input[offset++];
+      if (marker === 0xda || marker === 0xd9 || offset + 2 > input.length) break;
+      if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+      const length = input.readUInt16BE(offset);
+      if (length < 2 || offset + length > input.length) break;
+      if (marker === 0xe1) {
+        const segment = input.subarray(offset + 2, offset + length);
+        if (segment.toString("latin1", 0, 6) === "Exif\0\0") return segment;
       }
-      if (label === "GPS Position") {
-        const lat = getTagValue(tags, "GPSLatitude");
-        const lon = getTagValue(tags, "GPSLongitude");
-        if (lat && lon) {
-          entries.push([label, `${lat}, ${lon}`]);
-        }
-        continue;
-      }
-      for (const key of keys) {
-        const val = getTagValue(tags, key);
-        if (val) {
-          entries.push([label, val]);
-          break;
-        }
-      }
+      offset += length;
     }
-  } catch {
-    // EXIF parsing failed — not all images have EXIF data
+  } else if (input.toString("latin1", 0, 8) === "\x89PNG\r\n\x1a\n") {
+    for (let offset = 8; offset + 12 <= input.length; ) {
+      const length = input.readUInt32BE(offset);
+      if (offset + length + 12 > input.length) break;
+      const type = input.toString("latin1", offset + 4, offset + 8);
+      if (type === "IEND") break;
+      if (type === "eXIf") return input.subarray(offset + 8, offset + 8 + length);
+      offset += length + 12;
+    }
   }
-
-  return entries;
 }
 
-function getTagValue(tags: any, key: string): string | undefined {
-  // exif-reader returns different structures depending on the tag
-  const tag = tags[key];
-  if (tag === undefined || tag === null) return undefined;
-  if (typeof tag === "string") return tag;
-  if (typeof tag === "number") return String(tag);
-  if (typeof tag === "object" && "description" in tag) return String(tag.description);
-  if (typeof tag === "object" && "value" in tag) return String(tag.value);
-  if (Array.isArray(tag)) return tag.join(", ");
-  return String(tag);
-}
+function extractExifMetadata(input: Buffer): [string, string][] {
+  const payload = findExif(input);
+  if (!payload) return [];
 
-async function performOcr(
-  input: Buffer,
-  _info: StreamInfo,
-): Promise<string | null> {
+  let tags: ExifReader.Exif;
   try {
-    // Dynamic import to avoid loading tesseract.js when OCR is not used
-    const Tesseract = await import("tesseract.js");
-    const result = await Tesseract.recognize(input, "eng");
-    const data = result.data as any;
-
-    if (!data.words || data.words.length === 0) return null;
-
-    // Map OCR words to PositionedWord for table detection
-    const words: PositionedWord[] = (data.words as any[])
-      .filter((w) => w.text.trim())
-      .map((w) => ({
-        text: w.text.trim(),
-        x0: w.bbox.x0,
-        x1: w.bbox.x1,
-        top: w.bbox.y0,
-      }));
-
-    if (words.length === 0) return null;
-
-    // Estimate page width from rightmost word
-    const pageWidth = Math.max(...words.map((w) => w.x1)) + 10;
-
-    // Try table detection
-    const tableResult = detectTables(words, { pageWidth });
-    if (tableResult) return tableResult;
-
-    // Fall back to plain text from OCR
-    return data.text?.trim() || null;
+    tags = ExifReader(payload);
   } catch {
-    return null;
+    // Damaged optional metadata should not prevent OCR.
+    return [];
   }
+
+  const { Image: image, Photo: photo, GPSInfo: gps } = tags;
+  const entries: [string, string][] = [];
+  const width = photo?.PixelXDimension ?? image?.ImageWidth;
+  const height = photo?.PixelYDimension ?? image?.ImageLength;
+  if (width && height) entries.push(["Image Size", width + "x" + height]);
+
+  function add(label: string, value: unknown) {
+    if (value == null) return;
+    // Windows XP tags are UTF-16LE byte arrays.
+    const text = Array.isArray(value)
+      ? Buffer.from(value).toString("utf16le").replace(/\0+$/, "")
+      : String(value);
+    if (text.trim()) entries.push([label, text.trim()]);
+  }
+
+  add("Title", image?.XPTitle);
+  add("Description", image?.ImageDescription || image?.XPComment);
+  add("Keywords", image?.XPKeywords);
+  add("Artist", image?.Artist || image?.XPAuthor);
+  const date = photo?.DateTimeOriginal ?? photo?.DateTimeDigitized ?? image?.DateTime;
+  if (date instanceof Date && Number.isFinite(date.getTime())) {
+    add("Date Created", date.toISOString().slice(0, 19).replace("T", " "));
+  }
+  if (Array.isArray(gps?.GPSLatitude) && Array.isArray(gps.GPSLongitude)) {
+    const lat = gps.GPSLatitude.join(" ") + (gps.GPSLatitudeRef ?? "");
+    const lon = gps.GPSLongitude.join(" ") + (gps.GPSLongitudeRef ?? "");
+    add("GPS Position", lat + ", " + lon);
+  }
+  return entries;
 }

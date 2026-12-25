@@ -1,6 +1,7 @@
-import { readFile } from "node:fs/promises";
+import { createReadStream } from "node:fs";
 import { extname, basename } from "node:path";
-import { fileTypeFromBuffer } from "file-type";
+import { detectInfo } from "./detection.js";
+import { checkLimit, limitsFor, ResourceLimitError, type ResourceLimits } from "./limits.js";
 import {
   DocumentConverter,
   type StreamInfo,
@@ -33,12 +34,16 @@ interface ConverterRegistration {
 export interface MdizeOptions {
   /** If false, no built-in converters are registered. Default: true */
   enableBuiltins?: boolean;
+  limits?: Partial<ResourceLimits>;
 }
 
 export class Mdize {
   private registrations: ConverterRegistration[] = [];
 
+  private readonly limits: ResourceLimits;
+
   constructor(options?: MdizeOptions) {
+    this.limits = limitsFor(options?.limits);
     const enableBuiltins = options?.enableBuiltins ?? true;
     if (enableBuiltins) {
       this.registerBuiltins();
@@ -46,7 +51,7 @@ export class Mdize {
   }
 
   register(converter: DocumentConverter, priority = PRIORITY_SPECIFIC): void {
-    this.registrations.push({ converter, priority });
+    this.registrations.unshift({ converter, priority });
   }
 
   async convert(
@@ -61,13 +66,22 @@ export class Mdize {
 
   async convertFile(
     filePath: string,
-    options?: ConvertOptions,
+    options?: ConvertOptions & { streamInfo?: StreamInfo },
   ): Promise<ConversionResult> {
-    const buffer = await readFile(filePath);
+    const limits = limitsFor({ ...this.limits, ...options?.limits });
+    const chunks: Buffer[] = [];
+    let size = 0;
+    for await (const chunk of createReadStream(filePath)) {
+      size += chunk.length;
+      checkLimit(limits, "maxInputBytes", size);
+      chunks.push(chunk);
+    }
+    const buffer = Buffer.concat(chunks, size);
     const info: StreamInfo = {
       filename: basename(filePath),
-      localPath: filePath,
       extension: extname(filePath).toLowerCase(),
+      ...options?.streamInfo,
+      localPath: filePath,
     };
     return this.convertBuffer(buffer, info, options);
   }
@@ -77,27 +91,33 @@ export class Mdize {
     info?: StreamInfo,
     options?: ConvertOptions,
   ): Promise<ConversionResult> {
-    const resolvedInfo = await this.resolveStreamInfo(buffer, info);
+    const limits = limitsFor({ ...this.limits, ...options?.limits });
+    checkLimit(limits, "maxInputBytes", buffer.length);
+    const guesses = await detectInfo(buffer, info, limits);
     const sorted = [...this.registrations].sort(
       (a, b) => a.priority - b.priority,
     );
 
     const attempts: FailedConversionAttempt[] = [];
 
-    for (const { converter } of sorted) {
-      if (!converter.accepts(buffer, resolvedInfo)) {
-        continue;
-      }
-      try {
-        return await converter.convert(buffer, resolvedInfo, options);
-      } catch (err) {
-        attempts.push({
-          converter: converter.constructor.name,
-          error: err instanceof Error ? err : new Error(String(err)),
-        });
+    for (const guess of guesses) {
+      for (const { converter } of sorted) {
+        if (!converter.accepts(buffer, guess)) continue;
+        try {
+          const result = await converter.convert(buffer, guess, { ...options, limits });
+          checkLimit(limits, "maxOutputChars", result.markdown.length);
+          return result;
+        } catch (err) {
+          if (err instanceof ResourceLimitError) throw err;
+          attempts.push({
+            converter: converter.constructor.name,
+            error: err instanceof Error ? err : new Error(String(err)),
+          });
+        }
       }
     }
 
+    const resolvedInfo = guesses[0];
     if (attempts.length > 0) {
       throw new FileConversionError(
         `All matching converters failed for ${resolvedInfo.filename ?? "input"}`,
@@ -108,27 +128,6 @@ export class Mdize {
     throw new UnsupportedFormatError(
       `No converter found for ${resolvedInfo.filename ?? "input"} (mimetype: ${resolvedInfo.mimetype ?? "unknown"}, ext: ${resolvedInfo.extension ?? "unknown"})`,
     );
-  }
-
-  private async resolveStreamInfo(
-    buffer: Buffer,
-    info?: StreamInfo,
-  ): Promise<StreamInfo> {
-    const resolved: StreamInfo = { ...info };
-
-    if (!resolved.mimetype || !resolved.extension) {
-      try {
-        const detected = await fileTypeFromBuffer(buffer);
-        if (detected) {
-          if (!resolved.mimetype) resolved.mimetype = detected.mime;
-          if (!resolved.extension) resolved.extension = `.${detected.ext}`;
-        }
-      } catch {
-        // file-type detection failed, continue with what we have
-      }
-    }
-
-    return resolved;
   }
 
   private registerBuiltins(): void {

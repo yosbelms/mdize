@@ -1,3 +1,4 @@
+import ExcelJS from "exceljs";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, it, expect } from "vitest";
@@ -40,6 +41,24 @@ describe("XlsxConverter", () => {
       const buf = await readFile(join(TEST_FILES, "test.xlsx"));
       const result = await converter.convert(buf, { extension: ".xlsx" });
       expect(result.markdown).toMatch(/^## /m);
+    });
+
+    it("keeps cached results including zero, errors, and uncached formulas", async () => {
+      const workbook = new ExcelJS.Workbook();
+      const sheet = workbook.addWorksheet("Sales");
+      sheet.addRow(["Qty", "Price", "Total", "Zero", "Flag", "Missing", "Error"]);
+      sheet.addRow([
+        3, 4,
+        { formula: "A2*B2", result: 12 },
+        { formula: "A2-A2", result: 0 },
+        { formula: "A2>B2", result: false },
+        { formula: "SUM(A2:B2)" },
+        { formula: "1/0", result: { error: "#DIV/0!" } },
+      ]);
+      const buf = Buffer.from(await workbook.xlsx.writeBuffer());
+      const { markdown } = await converter.convert(buf, { extension: ".xlsx" });
+      expect(markdown).toContain("| 3 | 4 | 12 | 0 | false | =SUM(A2:B2) | #DIV/0! |");
+      expect(markdown).not.toContain("[object Object]");
     });
   });
 });

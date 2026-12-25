@@ -1,4 +1,7 @@
-import JSZip from "jszip";
+import type JSZip from "jszip";
+import { officeArchive } from "../office-archive.js";
+import { withOcr, type OcrSession } from "../ocr.js";
+import { checkLimit, limitsFor, type ResourceLimits } from "../limits.js";
 import { XMLParser } from "fast-xml-parser";
 import {
   DocumentConverter,
@@ -6,7 +9,7 @@ import {
   type ConversionResult,
   type ConvertOptions,
 } from "../base-converter.js";
-import { convertHtmlString } from "./html-converter.js";
+import { markdownTable } from "./markdown-table.js";
 
 const PPTX_EXTENSIONS = new Set([".pptx"]);
 const PPTX_MIMETYPES = new Set([
@@ -16,28 +19,17 @@ const PPTX_MIMETYPES = new Set([
 const xmlParser = new XMLParser({
   ignoreAttributes: false,
   attributeNamePrefix: "@_",
-  isArray: (name) => {
-    // These elements can appear multiple times
-    return [
-      "a:p",
-      "a:r",
-      "a:br",
-      "p:sp",
-      "p:pic",
-      "p:graphicFrame",
-      "p:grpSp",
-      "a:tr",
-      "a:tc",
-      "c:ser",
-      "c:pt",
-      "c:cat",
-      "c:val",
-      "c:numRef",
-      "c:strRef",
-      "c:numCache",
-      "c:strCache",
-      "p:cNvPr",
-    ].includes(name);
+  // Spaces at either edge of a run and leading zeros are significant.
+  trimValues: false,
+  parseTagValue: false,
+  // Keep fields and line breaks in sequence with the surrounding text runs.
+  updateTag(name, _path, attrs) {
+    if (name.endsWith(":svgBlip")) return "asvg:svgBlip";
+    if (name === "a:br") {
+      attrs["@_lineBreak"] = "1";
+      return "a:r";
+    }
+    return name === "a:fld" ? "a:r" : name;
   },
 });
 
@@ -53,7 +45,11 @@ export class PptxConverter extends DocumentConverter {
     _info: StreamInfo,
     options?: ConvertOptions,
   ): Promise<ConversionResult> {
-    const zip = await JSZip.loadAsync(input);
+    const zip = await officeArchive(input, limitsFor(options?.limits));
+    return withOcr(options, (ocr) => this.convertSlides(zip, options, ocr));
+  }
+
+  private async convertSlides(zip: JSZip, options?: ConvertOptions, ocr?: OcrSession) {
 
     // Get slide order from presentation.xml
     const presXml = await zip.file("ppt/presentation.xml")?.async("string");
@@ -77,7 +73,7 @@ export class PptxConverter extends DocumentConverter {
       const slideFile = rIdToFile[rId];
       if (!slideFile) continue;
 
-      const slidePath = `ppt/${slideFile}`;
+      const slidePath = resolveRelPath("ppt/presentation.xml", slideFile);
       const slideXml = await zip.file(slidePath)?.async("string");
       if (!slideXml) continue;
 
@@ -99,6 +95,7 @@ export class PptxConverter extends DocumentConverter {
         zip,
         slidePath,
         options,
+        ocr,
       );
       if (slideMarkdown.trim()) {
         parts.push(slideMarkdown.trim());
@@ -147,6 +144,7 @@ function buildRelMap(rels: any): Record<string, string> {
 }
 
 function resolveRelPath(basePath: string, relTarget: string): string {
+  if (relTarget.startsWith("/")) return relTarget.slice(1);
   const dir = basePath.substring(0, basePath.lastIndexOf("/"));
   // Handle relative paths like "../notesSlides/notesSlide1.xml"
   const parts = `${dir}/${relTarget}`.split("/");
@@ -164,12 +162,13 @@ async function processSlide(
   zip: JSZip,
   slidePath: string,
   options?: ConvertOptions,
+  ocr?: OcrSession,
 ): Promise<string> {
   const spTree =
     slide?.["p:sld"]?.["p:cSld"]?.["p:spTree"];
   if (!spTree) return "";
 
-  const shapes = collectShapes(spTree);
+  const shapes = collectShapes(spTree, options?.limits);
 
   // Sort by position: top-to-bottom, then left-to-right
   shapes.sort((a, b) => {
@@ -196,17 +195,25 @@ async function processSlide(
         if (imgFile && options?.keepDataUris) {
           const imgData = await imgFile.async("base64");
           const ext = imgRef.split(".").pop() ?? "png";
-          const mime = ext === "jpg" || ext === "jpeg" ? "image/jpeg" : `image/${ext}`;
+          const mime = ext === "svg" ? "image/svg+xml" : ext === "jpg" || ext === "jpeg" ? "image/jpeg" : `image/${ext}`;
           parts.push(`![${alt}](data:${mime};base64,${imgData})`);
         } else {
           const filename = imgRef.split("/").pop() ?? imgRef;
           parts.push(`![${alt}](${filename})`);
         }
+        if (ocr && imgFile && /\.(?:png|jpe?g)$/i.test(imgPath)) {
+          const text = await ocr.recognize(await imgFile.async("nodebuffer"));
+          if (text) parts.push(text);
+        }
       } else if (imgRef) {
         parts.push(`![${alt}](${imgRef})`);
       }
     } else if (shape.type === "chart") {
-      parts.push(shape.text);
+      const target = shape.relId && relMap[shape.relId];
+      if (!target) continue;
+      const path = resolveRelPath(slidePath, target);
+      const xml = await zip.file(path)?.async("string");
+      if (xml) parts.push(convertChart(xmlParser.parse(xml), options?.limits));
     }
   }
 
@@ -221,7 +228,7 @@ interface ShapeInfo {
   relId?: string;
 }
 
-function collectShapes(spTree: any): ShapeInfo[] {
+function collectShapes(spTree: any, limits?: Partial<ResourceLimits>): ShapeInfo[] {
   const shapes: ShapeInfo[] = [];
 
   // Regular shapes (p:sp)
@@ -245,8 +252,10 @@ function collectShapes(spTree: any): ShapeInfo[] {
     const pos = getPosition(pic);
     const alt = pic?.["p:nvPicPr"]?.["p:cNvPr"]?.["@_descr"] ??
       pic?.["p:nvPicPr"]?.["p:cNvPr"]?.["@_name"] ?? "";
-    const relId =
-      pic?.["p:blipFill"]?.["a:blip"]?.["@_r:embed"] ?? undefined;
+    const blip = pic?.["p:blipFill"]?.["a:blip"];
+    const svg = asArray(blip?.["a:extLst"]?.["a:ext"])
+      .find((ext) => ext["asvg:svgBlip"])?.["asvg:svgBlip"];
+    const relId = blip?.["@_r:embed"] ?? svg?.["@_r:embed"];
     shapes.push({
       type: "image",
       text: alt,
@@ -263,7 +272,7 @@ function collectShapes(spTree: any): ShapeInfo[] {
     if (table) {
       shapes.push({
         type: "table",
-        text: convertPptxTable(table),
+        text: convertPptxTable(table, limits),
         ...pos,
       });
       continue;
@@ -277,7 +286,7 @@ function collectShapes(spTree: any): ShapeInfo[] {
     if (chartRef) {
       shapes.push({
         type: "chart",
-        text: "", // Chart data is extracted separately if needed
+        text: "",
         relId: chartRef,
         ...pos,
       });
@@ -287,7 +296,7 @@ function collectShapes(spTree: any): ShapeInfo[] {
   // Group shapes (p:grpSp) — recurse
   const grpList = asArray(spTree["p:grpSp"]);
   for (const grp of grpList) {
-    shapes.push(...collectShapes(grp));
+    shapes.push(...collectShapes(grp, limits));
   }
 
   return shapes;
@@ -320,87 +329,100 @@ function extractShapeText(sp: any): string {
 }
 
 function extractParagraphs(txBody: any): string {
-  const paragraphs = asArray(txBody?.["a:p"]);
-  const lines: string[] = [];
-
-  for (const p of paragraphs) {
-    const runs = asArray(p?.["a:r"]);
-    let lineText = "";
-    for (const r of runs) {
-      const t = r?.["a:t"];
-      if (t !== undefined && t !== null) {
-        lineText += String(t);
-      }
-    }
-    // Also check for field text (a:fld)
-    const fld = p?.["a:fld"];
-    if (fld) {
-      const flds = Array.isArray(fld) ? fld : [fld];
-      for (const f of flds) {
-        const t = f?.["a:t"];
-        if (t !== undefined && t !== null) lineText += String(t);
-      }
-    }
-    lines.push(lineText);
-  }
-
-  return lines.join("\n");
+  return asArray(txBody?.["a:p"]).map((paragraph) =>
+    asArray(paragraph["a:r"]).map((run) =>
+      run["@_lineBreak"] ? "\n" : textValue(run["a:t"]),
+    ).join(""),
+  ).join("\n");
 }
 
-function convertPptxTable(tbl: any): string {
-  const rows = asArray(tbl?.["a:tr"]);
-  if (rows.length === 0) return "";
+function textValue(value: any): string {
+  if (typeof value === "object") return String(value?.["#text"] ?? "");
+  return String(value ?? "");
+}
 
-  const htmlParts: string[] = ["<table>"];
+function convertPptxTable(tbl: any, limits?: Partial<ResourceLimits>): string {
+  return markdownTable(asArray(tbl["a:tr"]).map((row) =>
+    asArray(row["a:tc"]).map((cell) => extractParagraphs(cell["a:txBody"])),
+  ), limits);
+}
 
-  for (let i = 0; i < rows.length; i++) {
-    const cells = asArray(rows[i]?.["a:tc"]);
-    const tag = i === 0 ? "th" : "td";
-    if (i === 0) htmlParts.push("<thead>");
-    if (i === 1) htmlParts.push("<tbody>");
-    htmlParts.push("<tr>");
-    for (const cell of cells) {
-      const text = extractParagraphs(cell?.["a:txBody"]);
-      htmlParts.push(`<${tag}>${escapeHtml(text)}</${tag}>`);
+// Cached points may be sparse or out of order. Align by idx, not XML order.
+function chartPoints(source: any): Map<number, string> {
+  const cache = source?.["c:strRef"]?.["c:strCache"]
+    ?? source?.["c:numRef"]?.["c:numCache"]
+    ?? source?.["c:strLit"] ?? source?.["c:numLit"];
+  const points = new Map<number, string>();
+  for (const point of asArray(cache?.["c:pt"])) {
+    const index = Number(point["@_idx"]);
+    if (Number.isInteger(index) && index >= 0) {
+      points.set(index, textValue(point["c:v"]));
     }
-    htmlParts.push("</tr>");
-    if (i === 0) htmlParts.push("</thead>");
   }
+  return points;
+}
 
-  htmlParts.push("</tbody></table>");
+function chartLabel(tx: any): string {
+  return extractParagraphs(tx?.["c:rich"]).trim()
+    || textValue(tx?.["c:v"]) || chartPoints(tx).get(0) || "";
+}
 
-  const { markdown } = convertHtmlString(htmlParts.join(""));
-  return markdown;
+function convertChart(document: any, limits?: Partial<ResourceLimits>): string {
+  const chart = document["c:chartSpace"]?.["c:chart"];
+  const title = chartLabel(chart?.["c:title"]?.["c:tx"]);
+  const parts = title ? ["### " + title] : [];
+
+  for (const [key, plots] of Object.entries(chart?.["c:plotArea"] ?? {})) {
+    if (!key.endsWith("Chart")) continue;
+    for (const plot of asArray<any>(plots)) {
+      const series = asArray(plot["c:ser"]);
+      if (!series.length) continue;
+      const header: string[] = [];
+      const columns: Map<number, string>[] = [];
+      const indices = new Set<number>();
+      const xy = series.some((s) => s["c:xVal"] != null);
+      const categories = new Map<number, string>();
+      if (!xy) {
+        header.push("Category");
+        columns.push(categories);
+      }
+      for (const [i, item] of series.entries()) {
+        const label = chartLabel(item["c:tx"]) || "Series " + (i + 1);
+        if (xy) {
+          header.push(label + " X", label + " Y");
+          columns.push(chartPoints(item["c:xVal"]), chartPoints(item["c:yVal"]));
+          if (item["c:bubbleSize"]) {
+            header.push(label + " Size");
+            columns.push(chartPoints(item["c:bubbleSize"]));
+          }
+        } else {
+          for (const [idx, name] of chartPoints(item["c:cat"])) {
+            categories.set(idx, name);
+          }
+          header.push(label);
+          columns.push(chartPoints(item["c:val"]));
+        }
+      }
+      for (const column of columns) {
+        for (const idx of column.keys()) indices.add(idx);
+      }
+      checkLimit(limitsFor(limits), "maxTableCells", (indices.size + 1) * header.length);
+      const rows = [...indices].sort((a, b) => a - b).map((idx) =>
+        columns.map((column) => column.get(idx) ?? ""),
+      );
+      parts.push(markdownTable([header, ...rows], limits));
+    }
+  }
+  return parts.join("\n\n");
 }
 
 function extractAllText(obj: any): string {
-  if (typeof obj === "string") return obj;
   if (typeof obj !== "object" || obj === null) return "";
-  if (obj["a:t"] !== undefined) return String(obj["a:t"]);
-
-  const parts: string[] = [];
-  for (const key of Object.keys(obj)) {
-    const val = obj[key];
-    if (Array.isArray(val)) {
-      for (const item of val) {
-        parts.push(extractAllText(item));
-      }
-    } else {
-      parts.push(extractAllText(val));
-    }
-  }
-  return parts.filter(Boolean).join("\n");
+  if (obj["a:p"]) return extractParagraphs(obj);
+  return Object.values(obj).map(extractAllText).filter(Boolean).join("\n");
 }
 
 function asArray<T>(val: T | T[] | undefined | null): T[] {
   if (val === undefined || val === null) return [];
   return Array.isArray(val) ? val : [val];
-}
-
-function escapeHtml(s: string): string {
-  return s
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
 }

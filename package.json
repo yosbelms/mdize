@@ -18,16 +18,17 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "typecheck": "tsc --noEmit",
-    "build": "npx tsc -d",
-    "clean": "find . -type f \\( -name \"*.js\" -o -name \"*.js.map\" -o -name \"*.d.ts\" -o -name \"*.d.ts.map\" \\) | grep -v \"./node_modules\" | xargs rm",
+    "build": "tsc -d",
+    "clean": "node -e \"require('node:fs').rmSync('dist', {recursive: true, force: true})\"",
     "prepublishOnly": "npm run clean && npm run build"
   },
   "author": "",
   "license": "MIT",
   "engines": {
-    "node": ">=18"
+    "node": "^20.18.1 || >=22.3.0"
   },
   "dependencies": {
+    "@napi-rs/canvas": "^0.1.92",
     "cheerio": "^1.2.0",
     "csv-parse": "^6.1.0",
     "exceljs": "^4.4.0",
@@ -35,17 +36,21 @@
     "fast-xml-parser": "^5.3.5",
     "file-type": "^21.3.0",
     "iconv-lite": "^0.7.2",
+    "image-size": "^2.0.2",
     "jschardet": "^3.1.4",
     "jszip": "^3.10.1",
     "mammoth": "^1.11.0",
     "pdfjs-dist": "^5.4.624",
     "tesseract.js": "^7.0.0",
     "turndown": "^7.2.2",
-    "turndown-plugin-gfm": "^1.0.2"
+    "turndown-plugin-gfm": "^1.0.2",
+    "yauzl": "^2.10.0"
   },
   "devDependencies": {
     "@types/node": "^25.2.2",
     "@types/turndown": "^5.0.6",
+    "@types/yauzl": "^2.10.3",
+    "domhandler": "^5.0.3",
     "typescript": "^5.9.3",
     "vitest": "^4.0.18"
   }

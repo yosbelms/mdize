@@ -52,8 +52,7 @@ const TEST_VECTORS: TestVector[] = [
     ],
     mustNotInclude: [],
   },
-  // test_mskanji.csv requires explicit charset hint (cp932).
-  // Tested separately in convertBuffer tests below.
+  { filename: "test_mskanji.csv", mustInclude: ["髙橋淳", "佐藤太郎"], mustNotInclude: [] },
   {
     filename: "test.json",
     mustInclude: [
@@ -155,7 +154,7 @@ describe("Mdize (integration)", () => {
       custom.register({
         accepts: (_input, info) => info.extension === ".custom",
         convert: async () => ({ markdown: "custom output" }),
-      } as any);
+      });
 
       const result = await custom.convertBuffer(Buffer.from("test"), {
         extension: ".custom",

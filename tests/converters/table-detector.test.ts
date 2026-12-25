@@ -45,6 +45,31 @@ describe("TableDetector", () => {
       expect(result).toContain("---");
     });
 
+    it("keeps multi-word cells together and sparse data out of the header", () => {
+      const words: PositionedWord[] = [];
+      for (const [row, labels] of [
+        ["Full Name", "Age", "Code", "Total", "Status"],
+        ["Ada Lovelace", "", "", "", "Active"],
+        ["Alan Turing", "30", "001", "50", "Active"],
+      ].entries()) {
+        for (const [column, label] of labels.entries()) {
+          if (!label) continue;
+          let x = column * 120;
+          for (const text of label.split(" ")) {
+            const x1 = x + text.length * 6;
+            words.push({ text, x0: x, x1, top: row * 20 });
+            x = x1 + 4;
+          }
+        }
+      }
+      expect(detectTables(words, { pageWidth: 600 })).toBe([
+        "| Full Name | Age | Code | Total | Status |",
+        "| --- | --- | --- | --- | --- |",
+        "| Ada Lovelace |  |  |  | Active |",
+        "| Alan Turing | 30 | 001 | 50 | Active |",
+      ].join("\n"));
+    });
+
     it("returns null for paragraph text", () => {
       // Simulate a long paragraph that spans the full width
       const words: PositionedWord[] = [];

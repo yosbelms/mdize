@@ -55,5 +55,16 @@ describe("CsvConverter", () => {
       expect(result.markdown).toContain("| 三木英子 | 25 | 大阪 |");
       expect(result.markdown).toContain("| 髙橋淳 | 35 | 名古屋 |");
     });
+
+    it("preserves extra fields, pipes, and line breaks in one rectangular table", async () => {
+      const csv = 'ID,Note|Detail\r\n1,"A|B"\r\n2,"first\r\nsecond",extra\r\n';
+      const { markdown } = await converter.convert(Buffer.from(csv), { extension: ".csv" });
+      expect(markdown).toBe([
+        "| ID | Note\\|Detail |  |",
+        "| --- | --- | --- |",
+        "| 1 | A\\|B |  |",
+        "| 2 | first<br>second | extra |",
+      ].join("\n"));
+    });
   });
 });

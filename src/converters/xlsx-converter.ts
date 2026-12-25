@@ -1,3 +1,6 @@
+import { withOcr } from "../ocr.js";
+import { officeArchive } from "../office-archive.js";
+import { checkLimit, limitsFor } from "../limits.js";
 import ExcelJS from "exceljs";
 import {
   DocumentConverter,
@@ -5,7 +8,7 @@ import {
   type ConversionResult,
   type ConvertOptions,
 } from "../base-converter.js";
-import { convertHtmlString } from "./html-converter.js";
+import { markdownTable } from "./markdown-table.js";
 
 const XLSX_EXTENSIONS = new Set([".xlsx"]);
 const XLSX_MIMETYPES = new Set([
@@ -24,74 +27,53 @@ export class XlsxConverter extends DocumentConverter {
     _info: StreamInfo,
     options?: ConvertOptions,
   ): Promise<ConversionResult> {
+    const limits = limitsFor(options?.limits);
+    const zip = await officeArchive(input, limits);
+    const buffer = await zip.generateAsync({ type: "nodebuffer" });
     const workbook = new ExcelJS.Workbook();
-    await workbook.xlsx.load(input as unknown as ExcelJS.Buffer);
+    await workbook.xlsx.load(buffer as unknown as ExcelJS.Buffer);
 
-    const parts: string[] = [];
-
-    workbook.eachSheet((sheet) => {
-      parts.push(`## ${sheet.name}\n`);
-
-      const rows: string[][] = [];
-      sheet.eachRow((row) => {
-        const cells: string[] = [];
-        row.eachCell({ includeEmpty: true }, (cell) => {
-          cells.push(cellToString(cell));
+    return withOcr(options, async (ocr) => {
+      const parts: string[] = [];
+      for (const sheet of workbook.worksheets) {
+        parts.push("## " + sheet.name);
+        const rows: string[][] = [];
+        let width = 0;
+        sheet.eachRow((row) => {
+          width = Math.max(width, row.cellCount);
+          checkLimit(limits, "maxTableCells", (rows.length + 1) * width);
+          const cells: string[] = [];
+          row.eachCell({ includeEmpty: true }, (cell) => cells.push(cellToString(cell)));
+          rows.push(cells);
         });
-        rows.push(cells);
-      });
-
-      if (rows.length === 0) return;
-
-      // Normalize all rows to the same column count
-      const maxCols = Math.max(...rows.map((r) => r.length));
-      for (const row of rows) {
-        while (row.length < maxCols) row.push("");
-      }
-
-      // Build HTML table, then convert to markdown
-      let html = "<table><thead><tr>";
-      for (const cell of rows[0]) {
-        html += `<th>${escapeHtml(cell)}</th>`;
-      }
-      html += "</tr></thead><tbody>";
-      for (let i = 1; i < rows.length; i++) {
-        html += "<tr>";
-        for (const cell of rows[i]) {
-          html += `<td>${escapeHtml(cell)}</td>`;
+        if (rows.length) parts.push(markdownTable(rows, limits));
+        if (!ocr) continue;
+        for (const { imageId, range } of sheet.getImages()) {
+          const image = workbook.getImage(Number(imageId));
+          if (!image?.buffer || !/^(png|jpe?g)$/i.test(image.extension)) continue;
+          const text = await ocr.recognize(Buffer.from(image.buffer));
+          if (text) {
+            const cell = sheet.getCell(range.tl.nativeRow + 1, range.tl.nativeCol + 1);
+            parts.push("**Image at " + cell.address + "**\n\n" + text);
+          }
         }
-        html += "</tr>";
       }
-      html += "</tbody></table>";
-
-      const { markdown } = convertHtmlString(html, options);
-      parts.push(markdown);
+      return { markdown: parts.join("\n\n").trim() };
     });
-
-    return { markdown: parts.join("\n\n").trim() };
   }
 }
 
 function cellToString(cell: ExcelJS.Cell): string {
-  if (cell.value === null || cell.value === undefined) return "";
-  if (typeof cell.value === "object" && "richText" in cell.value) {
-    return (cell.value as ExcelJS.CellRichTextValue).richText
-      .map((rt) => rt.text)
-      .join("");
+  // ExcelJS omits falsy cached results from cell.value, including zero.
+  const value = cell.type === ExcelJS.ValueType.Formula
+    ? cell.result ?? `=${cell.formula}`
+    : cell.value;
+  if (value == null) return "";
+  if (value instanceof Date) return value.toISOString();
+  if (typeof value === "object") {
+    if ("error" in value) return value.error;
+    if ("richText" in value) return value.richText.map((run) => run.text).join("");
+    if ("text" in value) return value.text;
   }
-  if (typeof cell.value === "object" && "text" in cell.value) {
-    return String((cell.value as { text: string }).text);
-  }
-  if (cell.value instanceof Date) {
-    return cell.value.toISOString();
-  }
-  return String(cell.value);
-}
-
-function escapeHtml(s: string): string {
-  return s
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+  return String(value);
 }

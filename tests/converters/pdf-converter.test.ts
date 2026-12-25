@@ -46,8 +46,18 @@ describe("PdfConverter", () => {
         join(TEST_FILES, "SPARSE-2024-INV-1234_borderless_table.pdf"),
       );
       const result = await converter.convert(buf, { extension: ".pdf" });
-      // Should have pipe-delimited table content
-      expect(result.markdown.length).toBeGreaterThan(0);
+      expect(result.markdown).toContain("| Product Code | Location | Expected | Actual | Variance | Status |");
+      expect(result.markdown).toContain("| SKU-4563 | D-22 | 180 | 156 | -24 | CRITICAL |");
+      expect(result.markdown).not.toContain("| Report ID:");
+    });
+
+    it("keeps receipt lines and phone numbers out of tables and lists", async () => {
+      const buf = await readFile(join(TEST_FILES, "RECEIPT-2024-TXN-98765_retail_purchase.pdf"));
+      const { markdown } = await converter.convert(buf, { extension: ".pdf" });
+      expect(markdown).not.toMatch(/^\|/m);
+      expect(markdown).toContain("(415) 555-0199");
+      expect(markdown).toContain("TOTAL $821.14");
+      expect(markdown).toContain("Member Discount $-50.00");
     });
 
     it("detects headings from larger font sizes", async () => {

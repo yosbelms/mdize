@@ -1,3 +1,6 @@
+import { checkLimit, limitsFor, type ResourceLimits } from "../limits.js";
+import { markdownTable } from "./markdown-table.js";
+
 export interface PositionedWord {
   text: string;
   x0: number;
@@ -7,6 +10,7 @@ export interface PositionedWord {
 
 export interface TableDetectorOptions {
   pageWidth: number;
+  limits?: Partial<ResourceLimits>;
   yTolerance?: number;
   columnGap?: number;
   globalColumnGap?: number;
@@ -16,14 +20,11 @@ export interface TableDetectorOptions {
 }
 
 interface RowInfo {
-  yKey: number;
   words: PositionedWord[];
   text: string;
-  lineWidth: number;
   xGroups: number[];
   isParagraph: boolean;
   hasPartialNumbering: boolean;
-  numColumns: number;
   isTableRow: boolean;
   alignedCount: number;
 }
@@ -46,76 +47,49 @@ export function detectTables(
 
   if (words.length === 0) return null;
 
-  // Step 1: Group words into rows by Y position
-  const rowsByY = new Map<number, PositionedWord[]>();
-  for (const w of words) {
-    const yKey = Math.round(w.top / yTolerance) * yTolerance;
-    let row = rowsByY.get(yKey);
-    if (!row) {
-      row = [];
-      rowsByY.set(yKey, row);
-    }
-    row.push(w);
+  // Use the first baseline in each row as its anchor. Rounding to a grid
+  // can split two cells whose positions differ by less than a pixel.
+  const grouped: PositionedWord[][] = [];
+  for (const word of [...words].sort((a, b) => a.top - b.top)) {
+    const row = grouped.at(-1);
+    if (!row || word.top - row[0].top > yTolerance) grouped.push([word]);
+    else row.push(word);
   }
 
-  // Sort each row by X and collect all inter-word gaps for adaptive thresholds
-  const sortedKeys = [...rowsByY.keys()].sort((a, b) => a - b);
   const allGaps: number[] = [];
-
-  for (const yKey of sortedKeys) {
-    const rw = rowsByY.get(yKey)!.sort((a, b) => a.x0 - b.x0);
-    rowsByY.set(yKey, rw);
-    for (let i = 1; i < rw.length; i++) {
-      const gap = rw[i].x0 - rw[i - 1].x1;
+  for (const row of grouped) {
+    row.sort((a, b) => a.x0 - b.x0);
+    for (let i = 1; i < row.length; i++) {
+      const gap = row[i].x0 - row[i - 1].x1;
       if (gap > 0) allGaps.push(gap);
     }
   }
 
-  // Adaptive column gap: use median inter-word gap as baseline.
-  // Words within the same "cell" typically have small gaps (~2-5px),
-  // while column separators have larger gaps. We use the 65th percentile
-  // as the split point, with a minimum of 8px.
-  let columnGap: number;
-  let globalColumnGap: number;
-  let alignTolerance: number;
-  if (columnGapOverride !== undefined) {
-    columnGap = columnGapOverride;
-    globalColumnGap = globalColumnGapOverride ?? Math.max(columnGap * 0.6, 8);
-    alignTolerance = alignToleranceOverride ?? columnGap * 0.8;
-  } else if (allGaps.length > 0) {
-    allGaps.sort((a, b) => a - b);
-    const p65 = allGaps[Math.floor(allGaps.length * 0.65)];
-    columnGap = Math.max(p65 * 1.2, 8);
-    globalColumnGap = globalColumnGapOverride ?? Math.max(columnGap * 0.6, 6);
-    alignTolerance = alignToleranceOverride ?? Math.max(columnGap * 1.5, 15);
-  } else {
-    columnGap = 50;
-    globalColumnGap = globalColumnGapOverride ?? 30;
-    alignTolerance = alignToleranceOverride ?? 40;
-  }
+  // Cap the threshold for sparse pages where most gaps separate cells.
+  allGaps.sort((a, b) => a - b);
+  const p65 = allGaps[Math.floor(allGaps.length * 0.65)] ?? 0;
+  const columnGap = columnGapOverride ?? Math.max(8, Math.min(p65 * 1.2, pageWidth * 0.02));
+  const globalColumnGap = globalColumnGapOverride ?? Math.max(columnGap * 0.6, 6);
+  const alignTolerance = alignToleranceOverride ?? Math.max(columnGap * 1.5, 15);
 
   // Build RowInfo
   const rows: RowInfo[] = [];
 
-  for (const yKey of sortedKeys) {
-    const rowWords = rowsByY.get(yKey)!;
+  for (const rowWords of grouped) {
     const text = rowWords.map((w) => w.text).join(" ");
     const lineWidth =
       rowWords.length > 0
         ? rowWords[rowWords.length - 1].x1 - rowWords[0].x0
         : 0;
 
-    // Step 2: Cluster X positions into column groups
-    const xPositions = rowWords.map((w) => w.x0);
-    const xGroups = clusterPositions(xPositions, columnGap);
-
-    // Compute gap range to distinguish paragraphs from dense table rows.
-    // Paragraphs have uniform small word gaps (range ≈ 0), while table rows
-    // have varied gaps even when densely packed.
+    // Use whitespace between boxes. Distances between left edges include
+    // the previous word's width and turn ordinary prose into columns.
+    const xGroups = [rowWords[0].x0];
     const rowGaps: number[] = [];
     for (let j = 1; j < rowWords.length; j++) {
-      const g = rowWords[j].x0 - rowWords[j - 1].x1;
-      if (g > 0) rowGaps.push(g);
+      const gap = rowWords[j].x0 - rowWords[j - 1].x1;
+      if (gap > 0) rowGaps.push(gap);
+      if (gap > columnGap) xGroups.push(rowWords[j].x0);
     }
     const gapRange =
       rowGaps.length > 1
@@ -131,33 +105,40 @@ export function detectTables(
       rowWords.length > 0 && PARTIAL_NUMBERING.test(rowWords[0].text);
 
     rows.push({
-      yKey,
       words: rowWords,
       text,
-      lineWidth,
       xGroups,
       isParagraph,
       hasPartialNumbering,
-      numColumns: xGroups.length,
       isTableRow: false,
       alignedCount: 0,
     });
   }
 
   // Step 3: Detect global column structure.
-  // Collect ALL word x0 positions from table-candidate rows, then use
+  // Collect cell starts from table-candidate rows, then use
   // frequency-based filtering to eliminate noise from header rows whose
   // positions can bridge adjacent data columns during clustering.
   const allX0s: number[] = [];
   let contributingRowCount = 0;
   for (const row of rows) {
-    if (row.numColumns >= 3 && !row.isParagraph) {
-      allX0s.push(...row.words.map((w) => w.x0));
+    if (row.xGroups.length >= 3 && !row.isParagraph && !row.hasPartialNumbering) {
+      allX0s.push(...row.xGroups);
       contributingRowCount++;
     }
   }
 
-  if (allX0s.length === 0) return null;
+  // Two-column forms need repeated aligned label/value pairs. Ignore
+  // narrow spaces between words and isolated pairs in narrative text.
+  if (contributingRowCount < 2) {
+    const pairs = rows.filter((row) => row.xGroups.length === 2 &&
+      !row.isParagraph && !row.hasPartialNumbering &&
+      row.xGroups[1] - row.xGroups[0] >= pageWidth * 0.12);
+    if (pairs.length < 3) return null;
+    allX0s.length = 0;
+    for (const row of pairs) allX0s.push(...row.xGroups);
+    contributingRowCount = pairs.length;
+  }
 
   // Filter to x0 positions that appear frequently across rows
   // (data columns repeat in many rows; header noise appears only 1-2 times)
@@ -172,7 +153,7 @@ export function detectTables(
   if (frequentPositions.length === 0) return null;
 
   const globalColumns = clusterPositions(frequentPositions, globalColumnGap);
-  if (globalColumns.length > maxColumns) return null;
+  if (globalColumns.length < 2 || globalColumns.length > maxColumns) return null;
 
   // Step 4: Classify rows as table or non-table
   // Require more aligned words when there are many columns — with 17+
@@ -182,18 +163,21 @@ export function detectTables(
   for (const row of rows) {
     if (row.isParagraph || row.hasPartialNumbering) continue;
 
-    let alignedCount = 0;
-    for (const word of row.words) {
-      for (const colX of globalColumns) {
-        if (Math.abs(word.x0 - colX) < alignTolerance) {
-          alignedCount++;
-          break;
+    // Each column can contribute at most one match per row.
+    const aligned = new Set<number>();
+    for (const x of row.xGroups) {
+      let nearest = -1;
+      let distance = alignTolerance;
+      for (const [i, colX] of globalColumns.entries()) {
+        if (Math.abs(x - colX) < distance) {
+          nearest = i;
+          distance = Math.abs(x - colX);
         }
       }
+      if (nearest !== -1) aligned.add(nearest);
     }
-
-    row.alignedCount = alignedCount;
-    if (alignedCount >= minAligned) {
+    row.alignedCount = aligned.size;
+    if (aligned.size >= minAligned) {
       row.isTableRow = true;
     }
   }
@@ -227,10 +211,34 @@ export function detectTables(
     }
   }
 
+  // Side-by-side forms often center their section titles over a pair
+  // of columns. Attach those titles to the start of each pair.
+  for (let i = 0; i + 2 < rows.length; i++) {
+    const header = rows[i];
+    const next = rows[i + 1];
+    if (header.isTableRow || header.words.length < 2 || header.isParagraph ||
+        !next.isTableRow || !rows[i + 2].isTableRow ||
+        next.xGroups.length !== header.words.length * 2) continue;
+    const centered = header.words.every((word, j) => {
+      const left = next.xGroups[j * 2], right = next.xGroups[j * 2 + 1];
+      return word.x0 >= left - alignTolerance && word.x0 < right &&
+        word.x1 >= right - alignTolerance;
+    });
+    if (centered) {
+      header.words = header.words.map((word, j) => ({ ...word, x0: next.xGroups[j * 2] }));
+      header.isTableRow = true;
+    }
+  }
+
+  // A single aligned line is insufficient evidence of a table.
+  for (const [i, row] of rows.entries()) {
+    if (!rows[i - 1]?.isTableRow && !rows[i + 1]?.isTableRow) row.isTableRow = false;
+  }
+
   // Step 5: Validate table density
   const totalRows = rows.length;
   const tableRowCount = rows.filter((r) => r.isTableRow).length;
-  if (tableRowCount / totalRows < minTableDensity) return null;
+  if (tableRowCount < 2 || tableRowCount / totalRows < minTableDensity) return null;
 
   // Step 6: Find consecutive table regions and format output
   const output: string[] = [];
@@ -256,6 +264,7 @@ export function detectTables(
     const tableRows = rows.slice(regionStart, i);
     const numCols = globalColumns.length;
 
+    checkLimit(limitsFor(options.limits), "maxTableCells", tableRows.length * numCols);
     const mdRows: string[][] = [];
     const colBuffer = Math.max(globalColumnGap * 0.5, 4);
     for (const row of tableRows) {
@@ -275,15 +284,7 @@ export function detectTables(
       mdRows.push(cells);
     }
 
-    const merged = mergeLogicalRows(mdRows);
-    if (merged.length > 0) {
-      // Header
-      output.push("| " + merged[0].join(" | ") + " |");
-      output.push("| " + merged[0].map(() => "---").join(" | ") + " |");
-      for (let r = 1; r < merged.length; r++) {
-        output.push("| " + merged[r].join(" | ") + " |");
-      }
-    }
+    output.push("", markdownTable(mergeLogicalRows(mdRows), options.limits), "");
   }
 
   const result = output.join("\n").trim();
@@ -312,7 +313,8 @@ function mergeLogicalRows(mdRows: string[][]): string[][] {
       if (row[c] !== "" && buffer[c] !== "") overlapCount++;
     }
 
-    if (overlapCount === 0 || newFilled < bufferFilled * 0.5) {
+    // Keep the first data row separate even when most of its cells are empty.
+    if (i > 1 && !row[0] && (overlapCount === 0 || newFilled < bufferFilled * 0.5)) {
       // Merge into buffer
       for (let c = 0; c < row.length; c++) {
         if (row[c] !== "") {
@@ -332,7 +334,7 @@ function mergeLogicalRows(mdRows: string[][]): string[][] {
 
 /**
  * Group nearby x0 positions and keep only groups with enough frequency.
- * Returns the mean position of each qualifying group.
+ * Returns the median position of each qualifying group.
  */
 function findFrequentPositions(
   positions: number[],

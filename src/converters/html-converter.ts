@@ -1,3 +1,4 @@
+import { decodeText } from "../detection.js";
 import * as cheerio from "cheerio";
 import TurndownService from "turndown";
 // @ts-ignore
@@ -108,8 +109,6 @@ export class HtmlConverter extends DocumentConverter {
     info: StreamInfo,
     options?: ConvertOptions,
   ): Promise<ConversionResult> {
-    const charset = info.charset ?? "utf-8";
-    const html = input.toString(charset as BufferEncoding);
-    return convertHtmlString(html, options);
+    return convertHtmlString(decodeText(input, info), options);
   }
 }

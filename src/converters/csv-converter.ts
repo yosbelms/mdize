@@ -1,6 +1,7 @@
+import { checkLimit, limitsFor } from "../limits.js";
+import { decodeText } from "../detection.js";
+import { markdownTable } from "./markdown-table.js";
 import { parse } from "csv-parse/sync";
-import iconv from "iconv-lite";
-import jschardet from "jschardet";
 import {
   DocumentConverter,
   type StreamInfo,
@@ -21,61 +22,21 @@ export class CsvConverter extends DocumentConverter {
   async convert(
     input: Buffer,
     info: StreamInfo,
-    _options?: ConvertOptions,
+    options?: ConvertOptions,
   ): Promise<ConversionResult> {
-    let charset = info.charset;
-    if (!charset) {
-      // Auto-detect encoding
-      const detected = jschardet.detect(input);
-      if (detected?.encoding && detected.confidence > 0.5) {
-        charset = detected.encoding;
-      } else {
-        charset = "utf-8";
-      }
-    }
-
-    let text: string;
-    if (iconv.encodingExists(charset)) {
-      text = iconv.decode(input, charset);
-    } else {
-      text = input.toString("utf-8");
-    }
-
-    // Remove BOM if present
-    if (text.charCodeAt(0) === 0xfeff) {
-      text = text.slice(1);
-    }
-
+    const text = decodeText(input, info);
+    const limits = limitsFor(options?.limits);
+    let width = 0, rows = 0;
     const records: string[][] = parse(text, {
       relax_column_count: true,
       skip_empty_lines: true,
+      on_record(row: string[]) {
+        width = Math.max(width, row.length);
+        checkLimit(limits, "maxTableCells", ++rows * width);
+        return row;
+      },
     });
 
-    if (records.length === 0) {
-      return { markdown: "" };
-    }
-
-    const header = records[0];
-    const numCols = header.length;
-
-    const lines: string[] = [];
-
-    // Header row
-    lines.push("| " + header.join(" | ") + " |");
-    // Separator
-    lines.push("| " + header.map(() => "---").join(" | ") + " |");
-
-    // Data rows
-    for (let i = 1; i < records.length; i++) {
-      const row = records[i];
-      // Pad or truncate to match header columns
-      const cells: string[] = [];
-      for (let j = 0; j < numCols; j++) {
-        cells.push(row[j] ?? "");
-      }
-      lines.push("| " + cells.join(" | ") + " |");
-    }
-
-    return { markdown: lines.join("\n") };
+    return { markdown: markdownTable(records, limits) };
   }
 }

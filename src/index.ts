@@ -1,3 +1,4 @@
+export { ResourceLimitError, DEFAULT_LIMITS, type ResourceLimits } from "./limits.js";
 export { Mdize, PRIORITY_SPECIFIC, PRIORITY_GENERIC } from "./mdize.js";
 export type { MdizeOptions } from "./mdize.js";
 export {
@@ -5,6 +6,7 @@ export {
   type StreamInfo,
   type ConversionResult,
   type ConvertOptions,
+  type OcrOptions,
 } from "./base-converter.js";
 export {
   MdizeError,

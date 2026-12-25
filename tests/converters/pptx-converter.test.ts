@@ -1,3 +1,4 @@
+import JSZip from "jszip";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, it, expect } from "vitest";
@@ -47,6 +48,52 @@ describe("PptxConverter", () => {
 
       // Should have image markdown
       expect(result.markdown).toMatch(/!\[.*\]\(.*\)/);
+    });
+
+    it("preserves spaces around styled runs and picture descriptions", async () => {
+      const buf = await readFile(join(TEST_FILES, "test.pptx"));
+      const { markdown } = await converter.convert(buf, { extension: ".pptx" });
+      expect(markdown).toContain("AutoGen is an open-source framework");
+      expect(markdown).toContain("tasks. AutoGen agents");
+      expect(markdown).toContain("Using AutoGen, developers");
+      expect(markdown).toContain("![The first page of the AutoGen ArXiv paper.");
+    });
+
+    it("keeps line breaks and fields in their original run order", async () => {
+      const zip = await JSZip.loadAsync(await readFile(join(TEST_FILES, "test.pptx")));
+      zip.file("ppt/slides/slide2.xml", [
+        "<p:sld><p:cSld><p:spTree><p:sp><p:txBody><a:p>",
+        "<a:r><a:t>First</a:t></a:r><a:br/>",
+        '<a:fld id="1"><a:t>002</a:t></a:fld>',
+        '<a:r><a:t xml:space="preserve"> items</a:t></a:r>',
+        "</a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>",
+      ].join(""));
+      const buf = await zip.generateAsync({ type: "nodebuffer" });
+      const { markdown } = await converter.convert(buf, { extension: ".pptx" });
+      expect(markdown).toContain("First\n002 items");
+    });
+
+    it("converts chart titles, series labels and cached values", async () => {
+      const buf = await readFile(join(TEST_FILES, "test.pptx"));
+      const { markdown } = await converter.convert(buf, { extension: ".pptx" });
+      expect(markdown).toContain("### a3f6004b-6f4f-4ea8-bee3-3741f4dc385f");
+      expect(markdown).toContain("| Category | Series 1 |");
+      expect(markdown).toContain("| 2000 | 2000 |\n| 2001 | 2001 |\n| 2002 | 2002 |\n| 2003 | 2003 |");
+    });
+
+    it("aligns sparse chart series by point index and preserves leading zeros", async () => {
+      const zip = await JSZip.loadAsync(await readFile(join(TEST_FILES, "test.pptx")));
+      zip.file("ppt/charts/chart1.xml", '<c:chartSpace><c:chart><c:plotArea><c:lineChart>' +
+        '<c:ser><c:tx><c:v>Jan</c:v></c:tx><c:cat><c:strLit>' +
+        '<c:pt idx="1"><c:v>002</c:v></c:pt><c:pt idx="0"><c:v>001</c:v></c:pt>' +
+        '</c:strLit></c:cat><c:val><c:numLit><c:pt idx="1"><c:v>0</c:v></c:pt>' +
+        '</c:numLit></c:val></c:ser><c:ser><c:tx><c:v>Feb</c:v></c:tx>' +
+        '<c:val><c:numLit><c:pt idx="0"><c:v>3</c:v></c:pt></c:numLit></c:val>' +
+        '</c:ser></c:lineChart></c:plotArea></c:chart></c:chartSpace>');
+      const buf = await zip.generateAsync({ type: "nodebuffer" });
+      const { markdown } = await converter.convert(buf, { extension: ".pptx" });
+      expect(markdown).toContain("| Category | Jan | Feb |");
+      expect(markdown).toContain("| 001 |  | 3 |\n| 002 | 0 |  |");
     });
   });
 });

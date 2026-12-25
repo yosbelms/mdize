@@ -1,4 +1,9 @@
-import { getDocument } from "pdfjs-dist/legacy/build/pdf.mjs";
+import type { PDFPageProxy } from "pdfjs-dist";
+import type { TextContent } from "pdfjs-dist/types/src/display/api.js";
+import { checkLimit, limitsFor, type ResourceLimits } from "../limits.js";
+import { withOcr, type OcrSession } from "../ocr.js";
+import { readPdfImages, pdfCanvasFactory } from "./pdf-ocr.js";
+import { markdownTable } from "./markdown-table.js";
 
 interface TextItem {
   str: string;
@@ -33,6 +38,8 @@ import {
 } from "./table-detector.js";
 import { convertHtmlString } from "./html-converter.js";
 
+// Keep parenthesized area codes such as (415) out of ordered lists.
+const ORDERED_MARKER = /^(?:\d+[.)]|[a-z][.)]|\((?:[a-z]|\d{1,2})\))\s/i;
 const PDF_EXTENSIONS = new Set([".pdf"]);
 const PDF_MIMETYPES = new Set(["application/pdf", "application/x-pdf"]);
 
@@ -48,79 +55,130 @@ export class PdfConverter extends DocumentConverter {
     _info: StreamInfo,
     options?: ConvertOptions,
   ): Promise<ConversionResult> {
-    const data = new Uint8Array(input);
-    const doc = await getDocument({ data, useSystemFonts: true }).promise;
-
-    const chunks: string[] = [];
-
-    for (let pageNum = 1; pageNum <= doc.numPages; pageNum++) {
-      const page = await doc.getPage(pageNum);
-      const textContent = await page.getTextContent();
-      const viewport = page.getViewport({ scale: 1.0 });
-
-      // Build positioned words from text items
-      const words: PositionedWord[] = [];
-      for (const item of textContent.items) {
-        if (!("str" in item)) continue;
-        const textItem = item as TextItem;
-        if (!textItem.str.trim()) continue;
-
-        const tx = textItem.transform;
-        const x0 = tx[4];
-        const top = viewport.height - tx[5];
-        const x1 = x0 + textItem.width;
-
-        words.push({ text: textItem.str.trim(), x0, x1, top });
-      }
-
-      // Try table detection
-      const tableResult = detectTables(words, { pageWidth: viewport.width });
-
-      if (tableResult) {
-        chunks.push(tableResult);
-      } else {
-        const annotations = await extractLinkAnnotations(page, viewport.height);
-        const html = buildPageHtml(
-          textContent.items as TextItem[],
-          (textContent.styles ?? {}) as Record<string, TextStyle>,
-          annotations,
-          viewport.height,
-        );
-        const { markdown } = convertHtmlString(html, options);
-        chunks.push(markdown);
-      }
+    const limits = limitsFor(options?.limits);
+    checkLimit(limits, "maxInputBytes", input.length);
+    const { getDocument } = await import("pdfjs-dist/legacy/build/pdf.mjs");
+    const task = getDocument({
+      data: new Uint8Array(input), useSystemFonts: true,
+      maxImageSize: limits.maxImagePixels,
+      CanvasFactory: options?.ocr ? await pdfCanvasFactory(limits) : undefined,
+    });
+    try {
+      const doc = await task.promise;
+      checkLimit(limits, "maxPdfPages", doc.numPages);
+      return await withOcr(options, async (ocr) => {
+        const chunks: string[] = [];
+        let total = 0, output = 0;
+        for (let i = 1; i <= doc.numPages; i++) {
+          const page = await doc.getPage(i);
+          try {
+            let pageChars = 0;
+            const count = (size: number) => {
+              checkLimit(limits, "maxCharsPerPage", pageChars += size);
+              checkLimit(limits, "maxTotalChars", total += size);
+            };
+            const chunk = await convertPage(page, limits, count, options, ocr);
+            if (chunk) {
+              output += chunk.length + (chunks.length ? 2 : 0);
+              checkLimit(limits, "maxOutputChars", output);
+              chunks.push(chunk);
+            }
+          } finally {
+            page.cleanup();
+          }
+        }
+        const markdown = mergeMasterFormatNumbering(chunks.join("\n\n"));
+        return { markdown: markdown.replace(/\n{3,}/g, "\n\n").trim() };
+      });
+    } finally {
+      await task.destroy();
     }
-
-    await doc.destroy();
-
-    let markdown = chunks.join("\n\n");
-
-    // Post-process: merge MasterFormat partial numbering
-    markdown = mergeMasterFormatNumbering(markdown);
-
-    // Normalize whitespace
-    markdown = markdown.replace(/\n{3,}/g, "\n\n").trim();
-
-    return { markdown };
   }
 }
 
-async function extractLinkAnnotations(
-  page: any,
-  _viewportHeight: number,
-): Promise<LinkAnnotation[]> {
+async function convertPage(
+  page: PDFPageProxy,
+  limits: ResourceLimits,
+  count: (size: number) => void,
+  options?: ConvertOptions,
+  ocr?: OcrSession,
+): Promise<string> {
+  const viewport = page.getViewport({ scale: 1 });
+  const items: TextItem[] = [];
+  const styles: Record<string, TextStyle> = {};
+  const reader = page.streamTextContent().getReader();
   try {
-    const annots = await page.getAnnotations();
-    const links: LinkAnnotation[] = [];
-    for (const a of annots) {
-      if (a.subtype === "Link" && a.url && a.rect) {
-        links.push({ url: a.url, rect: a.rect });
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      const content: TextContent = value;
+      Object.assign(styles, content.styles);
+      for (const item of content.items) {
+        if (!("str" in item)) continue;
+        count(item.str.length);
+        if (!item.str.trim()) continue;
+        const transform = [...item.transform];
+        const [x, y] = viewport.convertToViewportPoint(transform[4], transform[5]);
+        transform[4] = x;
+        transform[5] = viewport.height - y;
+        items.push({ ...item, transform });
       }
     }
-    return links;
-  } catch {
-    return [];
+  } catch (error) {
+    // PDF.js requires an Error when cancelling its worker stream.
+    await reader.cancel(error).catch(() => {});
+    throw error;
+  } finally {
+    reader.releaseLock();
   }
+
+  const links: LinkAnnotation[] = [];
+  const fields: string[][] = [];
+  for (const ann of await page.getAnnotations().catch(() => [])) {
+    if (ann.subtype === "Link" && ann.url && ann.rect) {
+      const [x1, y1, x2, y2] = viewport.convertToViewportRectangle(ann.rect);
+      links.push({ url: ann.url, rect: [Math.min(x1,x2), viewport.height - Math.max(y1,y2),
+        Math.max(x1,x2), viewport.height - Math.min(y1,y2)] });
+    }
+    if (ann.subtype !== "Widget" || ann.password || ann.hidden || ann.pushButton) continue;
+    const key = ann.alternativeText || ann.fieldName;
+    if (!key || ann.fieldValue == null) continue;
+    const value = Array.isArray(ann.fieldValue) ? ann.fieldValue.join(", ") : String(ann.fieldValue);
+    count(key.length + value.length);
+    fields.push([key, value]);
+  }
+
+  const images = ocr ? await readPdfImages(page, ocr, !items.length) : [];
+  const parts: string[] = [];
+  function emit(group: TextItem[]) {
+    if (!group.length) return;
+    const words: PositionedWord[] = group.map(({ transform, width, str }) => ({
+      text: str.trim(), x0: transform[4], x1: transform[4] + width,
+      top: viewport.height - transform[5],
+    }));
+    const table = detectTables(words, { pageWidth: viewport.width, limits });
+    parts.push(table ?? convertHtmlString(
+      buildPageHtml(group, styles, links, viewport.height), options,
+    ).markdown);
+  }
+
+  if (!images.length) {
+    emit(items);
+  } else {
+    items.sort((a, b) => b.transform[5] - a.transform[5]);
+    let start = 0;
+    for (const image of images) {
+      count(image.text.length);
+      let end = start;
+      while (end < items.length && viewport.height - items[end].transform[5] < image.top) end++;
+      emit(items.slice(start, end));
+      parts.push(image.text);
+      start = end;
+    }
+    emit(items.slice(start));
+  }
+  if (fields.length) parts.push(markdownTable([["Field", "Value"], ...fields], limits));
+  return parts.join("\n\n");
 }
 
 interface EnrichedItem {
@@ -255,7 +313,7 @@ function buildPageHtml(
       else headingLevel = 3;
     } else if (/^[•●○▪■\-*→]\s/.test(line.text)) {
       type = "bullet";
-    } else if (/^(\d+[.)]\s|[a-z][.)]\s|\([a-z0-9]+\)\s)/i.test(line.text)) {
+    } else if (ORDERED_MARKER.test(line.text)) {
       type = "ordered";
     }
 
@@ -293,10 +351,7 @@ function buildPageHtml(
     } else if (line.type === "ordered") {
       htmlParts.push("<ol>");
       while (i < classified.length && classified[i].type === "ordered") {
-        const olText = classified[i].text.replace(
-          /^(\d+[.)]\s|[a-z][.)]\s|\([a-z0-9]+\)\s)/i,
-          "",
-        );
+        const olText = classified[i].text.replace(ORDERED_MARKER, "");
         htmlParts.push(
           `<li>${formatInlineHtmlFromText(olText, classified[i])}</li>`,
         );
@@ -383,38 +438,4 @@ function escapeHtml(s: string): string {
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;");
-}
-
-function extractPlainText(items: TextItem[]): string {
-  const lines: string[] = [];
-  let currentLine = "";
-  let lastY: number | null = null;
-
-  for (const item of items) {
-    if (!("str" in item)) continue;
-    const y = item.transform[5];
-
-    if (lastY !== null && Math.abs(y - lastY) > 5) {
-      if (currentLine.trim()) {
-        lines.push(currentLine.trim());
-      }
-      currentLine = item.str;
-    } else {
-      if (
-        currentLine &&
-        !currentLine.endsWith(" ") &&
-        !item.str.startsWith(" ")
-      ) {
-        currentLine += " ";
-      }
-      currentLine += item.str;
-    }
-    lastY = y;
-  }
-
-  if (currentLine.trim()) {
-    lines.push(currentLine.trim());
-  }
-
-  return lines.join("\n");
 }
